@@ -1,0 +1,9 @@
+{
+  "name": "pi-py-repl",
+  "version": "0.1.0",
+  "description": "Persistent Python REPL skill and pyxec tool for pi",
+  "keywords": ["pi-package"],
+  "pi": {
+    "skills": ["./skills"]
+  }
+}

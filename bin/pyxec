@@ -1,0 +1,427 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["jupyter_client", "ipykernel", "click"]
+# ///
+"""Persistent Python kernel for non-interactive use (e.g. Claude Code).
+
+Wraps jupyter_client to provide a persistent Python REPL accessible via
+bash commands. State (variables, imports, connections) survives across
+invocations. The kernel runs as a background process; a connection file
+mediates communication over ZMQ.
+
+The client (this script) and the kernel can run in different Python
+environments. The kernel side requires ipykernel; the client side
+requires jupyter_client. They communicate over ZMQ sockets defined
+in the connection file.
+"""
+
+import json
+import os
+import re
+import sys
+import shlex
+import signal
+from pathlib import Path
+
+import click
+import jupyter_client
+
+REGISTRY_DIR = Path.home() / ".local" / "share" / "pyxec"
+
+
+def _ensure_registry():
+    REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _register(name, connection_file, pid):
+    _ensure_registry()
+    entry = {"connection_file": connection_file, "pid": pid}
+    (REGISTRY_DIR / f"{name}.json").write_text(json.dumps(entry))
+
+
+def _unregister(name):
+    path = REGISTRY_DIR / f"{name}.json"
+    if path.exists():
+        path.unlink()
+
+
+def _load_entry(name):
+    path = REGISTRY_DIR / f"{name}.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def _list_entries():
+    _ensure_registry()
+    entries = {}
+    for p in REGISTRY_DIR.glob("*.json"):
+        try:
+            entries[p.stem] = json.loads(p.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+    return entries
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_kernel(kernel):
+    """Resolve a kernel argument to a connection file path.
+
+    Accepts: a name from the registry, a path to a .json file, or None
+    (auto-selects if exactly one kernel is running).
+    """
+    if kernel is None:
+        entries = {n: e for n, e in _list_entries().items() if _pid_alive(e["pid"])}
+        if len(entries) == 0:
+            raise click.ClickException("No running kernels. Start one with: pyxec start")
+        if len(entries) == 1:
+            name, entry = next(iter(entries.items()))
+            click.echo(f"Using kernel '{name}'", err=True)
+            return entry["connection_file"]
+        names = ", ".join(entries.keys())
+        raise click.ClickException(f"Multiple kernels running ({names}). Specify which one.")
+
+    if os.path.isfile(kernel) and kernel.endswith(".json"):
+        return kernel
+
+    entry = _load_entry(kernel)
+    if entry is None:
+        raise click.ClickException(f"Unknown kernel '{kernel}'. Run 'pyxec ls' to see available kernels.")
+    if not _pid_alive(entry["pid"]):
+        _unregister(kernel)
+        raise click.ClickException(f"Kernel '{kernel}' is dead (pid {entry['pid']} gone). Cleaned up.")
+    return entry["connection_file"]
+
+
+def _default_name():
+    """Derive a default kernel name from the git repo or cwd."""
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return Path(result.stdout.strip()).name
+    return Path.cwd().name
+
+
+def _drain(client, msg_id, quiet=False):
+    """Drain iopub messages for a given execution.
+
+    Returns True if an error was encountered, False otherwise.
+    """
+    had_error = False
+    while True:
+        msg = client.get_iopub_msg(timeout=60)
+        if msg["parent_header"].get("msg_id") != msg_id:
+            continue
+        mt = msg["msg_type"]
+        content = msg["content"]
+        if quiet:
+            if mt == "error":
+                had_error = True
+                print("\n".join(content["traceback"]), file=sys.stderr)
+            elif mt == "status" and content["execution_state"] == "idle":
+                break
+            continue
+        if mt == "stream":
+            stream = sys.stdout if content["name"] == "stdout" else sys.stderr
+            stream.write(content["text"])
+        elif mt == "error":
+            had_error = True
+            print("\n".join(content["traceback"]), file=sys.stderr)
+        elif mt == "execute_result":
+            text = content["data"].get("text/plain", "")
+            if text:
+                print(text)
+        elif mt == "status" and content["execution_state"] == "idle":
+            break
+    return had_error
+
+
+def _daemonize(name):
+    """Double-fork to detach from the terminal. Returns a write fd in the
+    daemon process that sends data back to the parent's read fd. The parent
+    reads one line (the ready message), prints it, then exits."""
+    read_fd, write_fd = os.pipe()
+
+    pid = os.fork()
+    if pid > 0:
+        os.close(write_fd)
+        with os.fdopen(read_fd) as r:
+            msg = r.readline()
+            if msg:
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+        sys.exit(0)
+
+    os.close(read_fd)
+    os.setsid()
+
+    if os.fork() > 0:
+        sys.exit(0)
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    _ensure_registry()
+    log_fd = os.open(str(REGISTRY_DIR / f"{name}.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(log_fd)
+
+    return write_fd
+
+
+_TEMPLATE_PAT = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+def _run_kernel(name, cmd, setup, foreground):
+    """Core kernel lifecycle: start, register, setup, wait."""
+    existing = _load_entry(name)
+    if existing and _pid_alive(existing["pid"]):
+        click.echo(f"Kernel '{name}' is already running (pid {existing['pid']}).", err=True)
+        return
+
+    notify_fd = None
+    if not foreground:
+        notify_fd = _daemonize(name)
+
+    km = jupyter_client.KernelManager()
+    if cmd:
+        tokens = shlex.split(cmd)
+        tokens.extend(["-f", "{connection_file}"])
+
+        def _custom_format(extra_arguments=None, _t=tokens, _km=km):
+            ns = {
+                "connection_file": os.path.realpath(_km.connection_file),
+                "prefix": sys.prefix,
+            }
+            return [
+                _TEMPLATE_PAT.sub(lambda m: ns.get(m.group(1), m.group()), a)
+                for a in _t + (extra_arguments or [])
+            ]
+
+        km.format_kernel_cmd = _custom_format
+    km.start_kernel()
+    cf = km.connection_file
+
+    _register(name, cf, os.getpid())
+
+    ready_msg = f"Kernel '{name}' started (pid {os.getpid()}): {cf}\n"
+    if notify_fd is not None:
+        os.write(notify_fd, ready_msg.encode())
+        os.close(notify_fd)
+    else:
+        click.echo(ready_msg.rstrip(), err=True)
+
+    if setup:
+        client = jupyter_client.BlockingKernelClient(connection_file=cf)
+        client.load_connection_file()
+        client.start_channels()
+        try:
+            client.wait_for_ready(timeout=30)
+            msg_id = client.execute(setup)
+            had_error = _drain(client, msg_id, quiet=True)
+        finally:
+            client.stop_channels()
+        if had_error:
+            click.echo(
+                f"Warning: --setup code raised an error (kernel '{name}' is still running)",
+                err=True,
+            )
+
+    def _shutdown(*_):
+        _unregister(name)
+        km.shutdown_kernel(now=True)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.pause()
+
+
+@click.group()
+def cli():
+    """Persistent Python kernel for non-interactive use.
+
+    Start a Jupyter kernel once, then execute code against it from
+    separate bash commands. State persists across calls.
+
+    Kernels are registered by name (defaults to git repo / cwd name).
+    If only one kernel is running, exec/stop auto-select it.
+
+    \b
+    Quick start:
+        pyxec start
+        pyxec exec "x = 42"
+        pyxec exec "print(x)"
+        pyxec stop
+    """
+
+
+@cli.command()
+@click.option("--name", "-n", default=None, help="Kernel name. Defaults to git repo or cwd name.")
+@click.option(
+    "--cmd",
+    default=None,
+    help=(
+        "Override the kernel launch command. Use to run the kernel in a "
+        "project's Python environment. The -f <connection_file> flag is "
+        "appended automatically."
+    ),
+)
+@click.option(
+    "--setup",
+    default=None,
+    help="Python code to execute once after the kernel boots (e.g. Django setup, imports).",
+)
+@click.option(
+    "--foreground", "-f",
+    is_flag=True,
+    help="Run in the foreground instead of daemonizing.",
+)
+def start(name, cmd, setup, foreground):
+    """Start a new persistent kernel (daemonizes by default).
+
+    \b
+    Examples:
+        pyxec start
+        pyxec start --name myproject
+        pyxec start --cmd 'uv run python -m ipykernel_launcher'
+        pyxec start -n django \\
+            --cmd 'uv run dotenv -f .env-remote-shell run python -m ipykernel_launcher' \\
+            --setup 'import django; django.setup()'
+        pyxec start -f    # foreground, for debugging
+    """
+    if name is None:
+        name = _default_name()
+    _run_kernel(name, cmd, setup, foreground)
+
+
+@cli.command()
+@click.argument("kernel", required=False, default=None)
+def stop(kernel):
+    """Shut down a running kernel.
+
+    KERNEL can be a name or connection file path. If omitted and only
+    one kernel is running, stops that one.
+
+    \b
+    Examples:
+        pyxec stop
+        pyxec stop myproject
+        pyxec stop /tmp/tmpXXXXXXXX.json
+    """
+    if kernel and not os.path.isfile(kernel):
+        entry = _load_entry(kernel)
+        if entry and _pid_alive(entry["pid"]):
+            os.kill(entry["pid"], signal.SIGTERM)
+            _unregister(kernel)
+            click.echo(f"Kernel '{kernel}' stopped.", err=True)
+            return
+        elif entry:
+            _unregister(kernel)
+            click.echo(f"Kernel '{kernel}' was already dead. Cleaned up.", err=True)
+            return
+
+    cf = _resolve_kernel(kernel)
+    km = jupyter_client.KernelManager(connection_file=cf)
+    km.load_connection_file()
+    km.shutdown_kernel(now=True)
+
+    for name, entry in _list_entries().items():
+        if entry["connection_file"] == cf:
+            _unregister(name)
+
+    click.echo(f"Kernel stopped: {cf}", err=True)
+
+
+@cli.command("exec")
+@click.argument("kernel_or_code", required=False, default=None)
+@click.argument("code", required=False, default=None)
+def exec_code(kernel_or_code, code):
+    """Execute code in a running kernel.
+
+    If only one kernel is running, the kernel name can be omitted.
+    State persists across calls. Code can be provided via stdin.
+
+    \b
+    Examples:
+        pyxec exec "x = 42"                         # auto-select kernel
+        pyxec exec "print(x)"                       # auto-select kernel
+        pyxec exec myproject "User.objects.count()"  # by name
+        echo "print(42)" | pyxec exec               # code from stdin
+        echo "print(42)" | pyxec exec myproject     # stdin + kernel name
+    """
+    stdin_is_pipe = not sys.stdin.isatty()
+
+    if code is not None:
+        cf = _resolve_kernel(kernel_or_code)
+    elif kernel_or_code is not None:
+        entry = _load_entry(kernel_or_code)
+        if entry and _pid_alive(entry["pid"]) and stdin_is_pipe:
+            cf = _resolve_kernel(kernel_or_code)
+            code = sys.stdin.read().rstrip("\n")
+        else:
+            cf = _resolve_kernel(None)
+            code = kernel_or_code
+    elif stdin_is_pipe:
+        cf = _resolve_kernel(None)
+        code = sys.stdin.read().rstrip("\n")
+    else:
+        raise click.ClickException("No code provided. Pass code as an argument or pipe it via stdin.")
+
+    if not code:
+        raise click.ClickException("No code provided. Pass code as an argument or pipe it via stdin.")
+
+    client = jupyter_client.BlockingKernelClient(connection_file=cf)
+    client.load_connection_file()
+    client.start_channels()
+    try:
+        client.wait_for_ready(timeout=10)
+        msg_id = client.execute(code)
+        had_error = _drain(client, msg_id)
+    finally:
+        client.stop_channels()
+    if had_error:
+        sys.exit(1)
+
+
+@cli.command()
+@click.option("--all", "-a", "show_all", is_flag=True, help="Include dead kernels.")
+def ls(show_all):
+    """List registered kernels and their status."""
+    entries = _list_entries()
+    if not entries:
+        click.echo("No registered kernels.", err=True)
+        return
+
+    for name, entry in sorted(entries.items()):
+        pid = entry["pid"]
+        alive = _pid_alive(pid)
+        if not alive and not show_all:
+            _unregister(name)
+            continue
+        status = "running" if alive else "dead"
+        click.echo(f"{name}\tpid={pid}\t{status}\t{entry['connection_file']}")
+
+    live = {n: e for n, e in entries.items() if _pid_alive(e["pid"])}
+    if not live and not show_all:
+        click.echo("No running kernels.", err=True)
+
+
+if __name__ == "__main__":
+    cli()

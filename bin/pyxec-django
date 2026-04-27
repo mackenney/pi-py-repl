@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: pyxec-django [OPTIONS] [PROJECT_DIR]
+
+Start a pyxec kernel configured for a Django project.
+
+Validates preconditions, then launches pyxec with the correct Python,
+PYTHONPATH, DJANGO_SETTINGS_MODULE, and DJANGO_ALLOW_ASYNC_UNSAFE.
+
+Arguments:
+  PROJECT_DIR          Path to the Django project (contains manage.py).
+                       Defaults to current directory.
+
+Options:
+  -n, --name NAME      Kernel name (default: directory basename)
+  -e, --env FILE       Env file to source before launching the kernel.
+                       Relative paths resolved from PROJECT_DIR.
+  -f, --foreground     Run kernel in foreground (for debugging)
+  -h, --help           Show this help message
+  --write-access       Enable write access to the database. Read-only by default.
+                       Confirm with the user before using this flag.
+
+Examples:
+  pyxec-django
+  pyxec-django /path/to/myproject
+  pyxec-django -e .env-remote-shell
+  pyxec-django -n myapp -e /absolute/path/.env
+EOF
+    exit 0
+}
+
+die() { echo "Error: $1" >&2; exit 1; }
+
+# Parse arguments
+NAME=""
+ENV_FILE=""
+FOREGROUND=""
+PROJECT_DIR=""
+WRITE_ACCESS=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--name)      NAME="$2"; shift 2 ;;
+        -e|--env)       ENV_FILE="$2"; shift 2 ;;
+        -f|--foreground) FOREGROUND="-f"; shift ;;
+        -h|--help)      usage ;;
+        --write-access) WRITE_ACCESS=1; shift ;;
+        -*)             die "Unknown option: $1" ;;
+        *)              PROJECT_DIR="$1"; shift ;;
+    esac
+done
+
+PROJECT_DIR="${PROJECT_DIR:-.}"
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+
+# Precondition 1: manage.py exists
+[[ -f "$PROJECT_DIR/manage.py" ]] || die "No manage.py found in $PROJECT_DIR"
+
+# Precondition 2: extract DJANGO_SETTINGS_MODULE from manage.py
+SETTINGS_MODULE=$(grep -oP 'DJANGO_SETTINGS_MODULE["\x27],\s*["\x27]\K[^"\x27]+' "$PROJECT_DIR/manage.py" || true)
+if [[ -z "$SETTINGS_MODULE" ]]; then
+    # Try the other common pattern: os.environ.setdefault("DJANGO_SETTINGS_MODULE", "xxx")
+    SETTINGS_MODULE=$(grep 'DJANGO_SETTINGS_MODULE' "$PROJECT_DIR/manage.py" \
+        | grep -oP '"\K[^"]+(?="[^"]*$)' | tail -1 || true)
+fi
+[[ -n "$SETTINGS_MODULE" ]] || die "Could not extract DJANGO_SETTINGS_MODULE from manage.py"
+
+# Precondition 3: find the project's Python
+# Prefer uv's resolution (handles workspaces/monorepos correctly), fall back to walk-up
+PYTHON=""
+if command -v uv &>/dev/null; then
+    PYTHON=$(cd "$PROJECT_DIR" && uv run which python 2>/dev/null || true)
+fi
+if [[ -z "$PYTHON" || ! -x "$PYTHON" ]]; then
+    REPO_ROOT="$PROJECT_DIR"
+    while [[ "$REPO_ROOT" != "/" ]]; do
+        if [[ -f "$REPO_ROOT/pyproject.toml" && -d "$REPO_ROOT/.venv" ]]; then
+            break
+        fi
+        REPO_ROOT="$(dirname "$REPO_ROOT")"
+    done
+    PYTHON="$REPO_ROOT/.venv/bin/python"
+fi
+[[ -x "$PYTHON" ]] || die "No Python found. Tried 'uv run which python' and walking up from $PROJECT_DIR"
+
+# Precondition 4: ipykernel is installed
+"$PYTHON" -c "import ipykernel" 2>/dev/null || die "ipykernel not installed in $PYTHON. Run: uv add --dev ipykernel"
+
+# Precondition 5: env file exists (if specified)
+if [[ -n "$ENV_FILE" ]]; then
+    # Resolve relative paths from PROJECT_DIR
+    if [[ "$ENV_FILE" != /* ]]; then
+        ENV_FILE="$PROJECT_DIR/$ENV_FILE"
+    fi
+    [[ -f "$ENV_FILE" ]] || die "Env file not found: $ENV_FILE"
+fi
+
+# Precondition 6: settings module is importable
+PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+DJANGO_SETTINGS_MODULE="$SETTINGS_MODULE" \
+"$PYTHON" -c "import importlib; importlib.import_module('${SETTINGS_MODULE%%.*}')" 2>/dev/null \
+    || die "Cannot import '${SETTINGS_MODULE%%.*}' with PYTHONPATH=$PROJECT_DIR. Check your project structure."
+
+# Build the wrapper script
+WRAPPER=$(mktemp /tmp/pyxec-django-XXXXXX.sh)
+chmod +x "$WRAPPER"
+
+cat > "$WRAPPER" <<SCRIPT
+#!/usr/bin/env bash
+SCRIPT
+
+if [[ -n "$ENV_FILE" ]]; then
+    cat >> "$WRAPPER" <<SCRIPT
+set -a
+source "$ENV_FILE"
+set +a
+SCRIPT
+fi
+
+cat >> "$WRAPPER" <<SCRIPT
+export DJANGO_SETTINGS_MODULE="$SETTINGS_MODULE"
+export DJANGO_ALLOW_ASYNC_UNSAFE=1
+export PYTHONPATH="$PROJECT_DIR\${PYTHONPATH:+:\$PYTHONPATH}"
+cd "$PROJECT_DIR"
+exec "$PYTHON" -m ipykernel_launcher "\$@"
+SCRIPT
+
+# Derive kernel name
+if [[ -z "$NAME" ]]; then
+    NAME="$(basename "$PROJECT_DIR")"
+fi
+
+# Stop existing kernel with same name if dead
+pyxec ls -a 2>/dev/null | grep "^${NAME}	" | grep -q dead && pyxec stop "$NAME" 2>/dev/null || true
+
+if [[ -z "$WRITE_ACCESS" ]]; then
+    SETUP_CODE="import django; django.setup()
+from django.conf import settings
+for db in settings.DATABASES.values():
+    db.setdefault('OPTIONS', {})['options'] = '-c default_transaction_read_only=on'"
+else
+    SETUP_CODE="import django; django.setup()"
+fi
+
+echo "Starting Django kernel '$NAME'..." >&2
+echo "  Project:  $PROJECT_DIR" >&2
+echo "  Settings: $SETTINGS_MODULE" >&2
+echo "  Python:   $PYTHON" >&2
+[[ -n "$ENV_FILE" ]] && echo "  Env file: $ENV_FILE" >&2
+if [[ -z "$WRITE_ACCESS" ]]; then
+    echo "  DB mode:  read-only (pass --write-access to enable writes)" >&2
+else
+    echo "  DB mode:  ⚠ WRITE ACCESS ENABLED" >&2
+fi
+
+pyxec start -n "$NAME" --cmd "$WRAPPER" --setup "$SETUP_CODE" $FOREGROUND
