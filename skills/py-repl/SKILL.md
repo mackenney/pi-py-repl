@@ -1,6 +1,6 @@
 ---
 name: py-repl
-description: "Persistent Python REPL using pyxec and Jupyter kernels. Use for interactive Python exploration, Django shell access, inspecting live data, and running code that needs state across multiple executions. IMPORTANT: state (imports, variables, connections) persists across ALL exec calls in the same kernel — never re-import or redefine what was already set in a previous exec. Trigger phrases: python repl, start a kernel, django shell, interactive python, run python, persistent python, inspect data, explore data, start repl, python shell, connect to django. Use when you need to run Python code interactively with preserved state, or when working with Django models and live databases."
+description: Persistent Python REPL via pyxec and Jupyter kernels. State (imports, variables, connections) persists across executions — suited for interactive exploration, Django shell access, and live data inspection.
 user_invocable: true
 ---
 
