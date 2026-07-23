@@ -219,6 +219,23 @@ def _kernel_pid_from_km(km):
 HARD_KILL_WAIT_S = 3
 KILL_SETTLE_WAIT_S = 1
 
+# Set for the duration of any _hard_terminate() call. Both exec_code's and
+# _exec_detached's _caller_cancel signal handlers check this before
+# unwinding the stack (sys.exit / raise KeyboardInterrupt): signal handlers
+# run on the main thread at the next bytecode-boundary check, so a SIGINT/
+# SIGTERM arriving while _hard_terminate is mid-escalation (e.g. inside its
+# HARD_KILL_WAIT_S polling loop, between sending SIGTERM and confirming the
+# kernel died) would otherwise unwind through it via SystemExit/
+# KeyboardInterrupt, potentially abandoning the escalation partway (kernel
+# SIGTERM'd but never verified dead, or the pgid-SIGKILL fallback skipped
+# entirely) and returning a misleading outcome to the caller. While this
+# flag is set, the handler still best-effort soft-cancels (harmless, and the
+# in-flight hard-terminate will supersede it anyway) but does not unwind;
+# _hard_terminate is left to run to completion and its own return value
+# drives caller-visible outcome reporting.
+_HARD_TERMINATE_IN_PROGRESS = False
+KILL_SETTLE_WAIT_S = 1
+
 
 def _mark_hard_terminated_if_detached(name, entry):
     """Best-effort: if `entry` has an in-flight detached execution
@@ -271,43 +288,48 @@ def _hard_terminate(name, entry):
     exhaustion/wraparound within the registry entry's lifetime and is treated
     as an accepted trade-off, not a defect this function engineers around.
     """
-    daemon_pid = entry.get("pid")
-    kernel_pid = entry.get("kernel_pid")
-    kernel_pgid = entry.get("kernel_pgid")
+    global _HARD_TERMINATE_IN_PROGRESS
+    _HARD_TERMINATE_IN_PROGRESS = True
+    try:
+        daemon_pid = entry.get("pid")
+        kernel_pid = entry.get("kernel_pid")
+        kernel_pgid = entry.get("kernel_pgid")
 
-    if daemon_pid and _pid_alive(daemon_pid):
-        try:
-            os.kill(daemon_pid, signal.SIGTERM)
-        except OSError:
-            pass
-        deadline = time.monotonic() + HARD_KILL_WAIT_S
-        while time.monotonic() < deadline:
-            if kernel_pid is None or not _pid_alive(kernel_pid):
-                _unregister(name)
-                return "daemon-shutdown"
-            time.sleep(0.1)
+        if daemon_pid and _pid_alive(daemon_pid):
+            try:
+                os.kill(daemon_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + HARD_KILL_WAIT_S
+            while time.monotonic() < deadline:
+                if kernel_pid is None or not _pid_alive(kernel_pid):
+                    _unregister(name)
+                    return "daemon-shutdown"
+                time.sleep(0.1)
 
-    if kernel_pid is not None and _pid_alive(kernel_pid):
-        try:
-            if kernel_pgid and kernel_pgid != os.getpgid(0):
-                os.killpg(kernel_pgid, signal.SIGKILL)
-            else:
-                os.kill(kernel_pid, signal.SIGKILL)
-        except OSError:
-            pass
-        # SIGKILL delivery/zombie-transition is not instantaneous: the kernel
-        # may still transiently report alive for a few milliseconds after the
-        # signal is sent. Poll briefly rather than checking once immediately,
-        # to avoid a false "failed" verdict racing the kernel's own state
-        # transition to zombie.
-        settle_deadline = time.monotonic() + KILL_SETTLE_WAIT_S
-        while time.monotonic() < settle_deadline and _pid_alive(kernel_pid):
-            time.sleep(0.05)
+        if kernel_pid is not None and _pid_alive(kernel_pid):
+            try:
+                if kernel_pgid and kernel_pgid != os.getpgid(0):
+                    os.killpg(kernel_pgid, signal.SIGKILL)
+                else:
+                    os.kill(kernel_pid, signal.SIGKILL)
+            except OSError:
+                pass
+            # SIGKILL delivery/zombie-transition is not instantaneous: the kernel
+            # may still transiently report alive for a few milliseconds after the
+            # signal is sent. Poll briefly rather than checking once immediately,
+            # to avoid a false "failed" verdict racing the kernel's own state
+            # transition to zombie.
+            settle_deadline = time.monotonic() + KILL_SETTLE_WAIT_S
+            while time.monotonic() < settle_deadline and _pid_alive(kernel_pid):
+                time.sleep(0.05)
 
-    _unregister(name)
-    if kernel_pid is not None and _pid_alive(kernel_pid):
-        return "failed"
-    return "killed"
+        _unregister(name)
+        if kernel_pid is not None and _pid_alive(kernel_pid):
+            return "failed"
+        return "killed"
+    finally:
+        _HARD_TERMINATE_IN_PROGRESS = False
 
 
 def _entry_for_cf(cf):
@@ -604,7 +626,19 @@ def _exec_detached(kname, kentry, cf, code):
             _soft_cancel(client)     # best-effort; never block exit
         except Exception:
             pass
-        sys.exit(0)
+        # Do not unwind through an in-flight _hard_terminate: this handler
+        # runs on the main thread (signals are delivered at the next
+        # bytecode-boundary check, not true async-interrupt context), and
+        # _hard_terminate's own escalation logic (SIGTERM-daemon poll, pgid-
+        # SIGKILL fallback, death verification) is not reentrant/interruption-
+        # safe — a SystemExit raised mid-poll here would abandon it partway,
+        # e.g. after sending SIGTERM but before confirming the kernel died,
+        # leaving inconsistent state and a misleading outcome. The soft-cancel
+        # above is still sent (harmless; the in-flight hard-terminate
+        # supersedes it), but exit is deferred to when _hard_terminate
+        # actually returns.
+        if not _HARD_TERMINATE_IN_PROGRESS:
+            sys.exit(0)
 
     try:
         client.wait_for_ready(timeout=10)        # shell round-trip (kernel_info) proves
@@ -997,7 +1031,12 @@ def exec_code(kernel_or_code, code, detach):
             _soft_cancel(client)     # best-effort; never block exit
         except Exception:
             pass
-        raise KeyboardInterrupt
+        # See the matching comment in _exec_detached's _caller_cancel: do not
+        # unwind through an in-flight _hard_terminate (not reentrant/
+        # interruption-safe). Soft-cancel above is still sent; exit is
+        # deferred to when _hard_terminate actually returns.
+        if not _HARD_TERMINATE_IN_PROGRESS:
+            raise KeyboardInterrupt
 
     try:
         client.wait_for_ready(timeout=10)
