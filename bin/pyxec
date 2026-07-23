@@ -99,10 +99,16 @@ def _register(name, connection_file, pid):
 
 
 def _unregister(name):
-    path = REGISTRY_DIR / f"{name}.json"
-    if path.exists():
-        path.unlink()
+    """Remove the registry entry for `name`, holding the same per-name flock
+    used by _update_entry so a concurrent read-merge-write cannot race a
+    delete (consistent locking discipline with every other mutator)."""
+    _ensure_registry()
     lock_path = REGISTRY_DIR / f"{name}.lock"
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = REGISTRY_DIR / f"{name}.json"
+        if path.exists():
+            path.unlink()
     try:
         lock_path.unlink()
     except OSError:
@@ -116,10 +122,7 @@ def _load_entry(name):
     try:
         return json.loads(path.read_text())
     except json.JSONDecodeError:
-        try:
-            return json.loads(path.read_text())
-        except json.JSONDecodeError:
-            return None
+        return None
 
 
 def _list_entries():
@@ -140,7 +143,18 @@ def _pid_alive(pid):
     still holds a process-table entry (os.kill(pid, 0) succeeds against it)
     but is not running, will consume no further resources, and should not be
     treated as "alive" by any liveness/hard-terminate check.
+
+    Also returns False for any non-positive pid (None, 0, negative). This
+    matters beyond input validation: os.kill(pid, 0) is NOT a plain existence
+    check for pid <= 0 — POSIX special-cases pid 0 as "every process in the
+    caller's process group" and negative pid as "every process in that
+    process group id", so os.kill(0, 0)/os.kill(-1, 0) can succeed even though
+    no single process with that pid exists. Callers pass a sentinel like
+    `entry.get("pid")` (None for a partial/malformed entry) here; without this
+    guard that would be misreported as "alive".
     """
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except OSError:
@@ -192,7 +206,23 @@ def _hard_terminate(name, entry):
     without a provisioner its shutdown_kernel() is inert (root cause of the
     old stop bug).
 
-    Returns a short string describing which path succeeded.
+    Returns one of three strings, all load-bearing for callers (both `stop`
+    call sites branch on `outcome == "failed"` as their sole error condition):
+      "daemon-shutdown" - the daemon handled it via its live-provisioner path.
+      "killed"          - the daemon path was unavailable/timed out; the pgid/pid
+                          SIGKILL fallback confirmed the kernel process gone.
+      "failed"          - neither path could confirm the kernel process is dead;
+                          it may still be running. Callers MUST treat this as an
+                          error, not a soft warning.
+
+    Accepted risk (documented, not engineered around - same framing as the
+    spec's own Known Limitations): the pgid/pid SIGKILL fallback identifies its
+    target only by pid/pgid liveness (_pid_alive), with no secondary identity
+    check (start time, command name). If a stale registry entry survives long
+    enough for the OS to recycle that exact pid/pgid for an unrelated process,
+    the fallback could signal the wrong process. This requires pid space
+    exhaustion/wraparound within the registry entry's lifetime and is treated
+    as an accepted trade-off, not a defect this function engineers around.
     """
     daemon_pid = entry.get("pid")
     kernel_pid = entry.get("kernel_pid")
@@ -278,9 +308,9 @@ def _resolve_kernel(kernel):
     entry = _load_entry(kernel)
     if entry is None:
         raise click.ClickException(f"Unknown kernel '{kernel}'. Run 'pyxec ls' to see available kernels.")
-    if not _pid_alive(entry["pid"]):
+    if not _pid_alive(entry.get("pid")):
         _unregister(kernel)
-        raise click.ClickException(f"Kernel '{kernel}' is dead (pid {entry['pid']} gone). Cleaned up.")
+        raise click.ClickException(f"Kernel '{kernel}' is dead (pid {entry.get('pid')} gone). Cleaned up.")
     return entry["connection_file"]
 
 
@@ -341,35 +371,39 @@ def _drain(client, msg_id, quiet=False, out=None,
                     print("\n".join(content["traceback"]), file=sys.stderr)
                 elif mt == "status" and content["execution_state"] == "idle":
                     return DrainOutcome("completed" if state == "RUNNING" else "interrupted", had_error)
-                continue
-            if mt == "stream":
-                if out is not None:
-                    out.write(content["text"])
-                    out.flush()
-                else:
-                    stream = sys.stdout if content["name"] == "stdout" else sys.stderr
-                    stream.write(content["text"])
-                    stream.flush()
-            elif mt == "error":
-                had_error = True
-                text = "\n".join(content["traceback"])
-                if out is not None:
-                    out.write(text + "\n")
-                    out.flush()
-                else:
-                    print(text, file=sys.stderr)
-            elif mt == "execute_result":
-                text = content["data"].get("text/plain", "")
-                if text:
+            else:
+                if mt == "stream":
+                    if out is not None:
+                        out.write(content["text"])
+                        out.flush()
+                    else:
+                        stream = sys.stdout if content["name"] == "stdout" else sys.stderr
+                        stream.write(content["text"])
+                        stream.flush()
+                elif mt == "error":
+                    had_error = True
+                    text = "\n".join(content["traceback"])
                     if out is not None:
                         out.write(text + "\n")
                         out.flush()
                     else:
-                        print(text)
-                        sys.stdout.flush()
-            elif mt == "status" and content["execution_state"] == "idle":
-                return DrainOutcome("completed" if state == "RUNNING" else "interrupted", had_error)
-            continue
+                        print(text, file=sys.stderr)
+                elif mt == "execute_result":
+                    text = content["data"].get("text/plain", "")
+                    if text:
+                        if out is not None:
+                            out.write(text + "\n")
+                            out.flush()
+                        else:
+                            print(text)
+                            sys.stdout.flush()
+                elif mt == "status" and content["execution_state"] == "idle":
+                    return DrainOutcome("completed" if state == "RUNNING" else "interrupted", had_error)
+        # Deadline/grace check runs UNCONDITIONALLY every loop iteration,
+        # regardless of whether a matching message arrived this pass. A
+        # matching message must NOT `continue` past this point, or a client
+        # emitting output faster than IDLE_POLL_S would never be checked
+        # against the total-duration budget (invariant 1).
         now = time.monotonic()
         if state == "RUNNING" and deadline is not None and now >= deadline:
             try:
@@ -506,15 +540,18 @@ def _exec_detached(kname, kentry, cf, code):
         msg_id = client.execute(code)            # ONLY after the SUB is attached+settled
         out_path = str(REGISTRY_DIR / f"{kname}.{msg_id}.out")
 
+        # Repoint the registry at the NEW output file BEFORE unlinking the
+        # previous one (fix ordering: `pyxec attach` landing between these two
+        # steps must never observe a registry entry pointing at an already-
+        # deleted path).
         prev = kentry.get("last_async_output_file")   # unlink superseded log, best-effort
+        _update_entry(kname, last_async_msg_id=msg_id, last_async_output_file=out_path,
+                      last_async_state="running", last_async_submitted_at=time.time())
         if prev and prev != out_path:
             try:
                 os.unlink(prev)
             except OSError:
                 pass
-
-        _update_entry(kname, last_async_msg_id=msg_id, last_async_output_file=out_path,
-                      last_async_state="running", last_async_submitted_at=time.time())
 
         os.write(notify_fd, f"Detached: msg_id={msg_id} output={out_path}\n".encode())
         os.close(notify_fd)
@@ -530,7 +567,16 @@ def _exec_detached(kname, kentry, cf, code):
         if outcome.status == "completed" and outcome.had_error:
             final = "error"
         if outcome.status != "hard_terminated":     # registry entry is gone after hard-terminate
-            _update_entry(kname, last_async_state=final)
+            # Best-effort identity check, not a strict consistency guarantee: a
+            # later --detach submission against the same kernel may have already
+            # repointed last_async_msg_id at its own execution by the time this
+            # driver's own _drain call returns. Skip the write rather than
+            # misattributing this driver's completion status to a different,
+            # newer execution (see fact-check cluster E: concurrent --detach
+            # invocations racing the single-slot registry fields).
+            current = _load_entry(kname) or {}
+            if current.get("last_async_msg_id") == msg_id:
+                _update_entry(kname, last_async_state=final)
     finally:
         if old_int is not None:
             signal.signal(signal.SIGINT, old_int)
@@ -572,8 +618,8 @@ def _status_observer(name, cf, stop_event):
 def _run_kernel(name, cmd, setup, foreground):
     """Core kernel lifecycle: start, register, setup, wait."""
     existing = _load_entry(name)
-    if existing and _pid_alive(existing["pid"]):
-        click.echo(f"Kernel '{name}' is already running (pid {existing['pid']}).", err=True)
+    if existing and _pid_alive(existing.get("pid")):
+        click.echo(f"Kernel '{name}' is already running (pid {existing.get('pid')}).", err=True)
         return
 
     notify_fd = None
@@ -616,9 +662,10 @@ def _run_kernel(name, cmd, setup, foreground):
         click.echo(ready_msg.rstrip(), err=True)
 
     stop_event = threading.Event()
-    threading.Thread(
+    observer_thread = threading.Thread(
         target=_status_observer, args=(name, cf, stop_event), daemon=True
-    ).start()
+    )
+    observer_thread.start()
 
     if setup:
         client = jupyter_client.BlockingKernelClient(connection_file=cf)
@@ -638,6 +685,14 @@ def _run_kernel(name, cmd, setup, foreground):
 
     def _shutdown(*_):
         stop_event.set()
+        # Bounded join: closes the race where the observer thread is blocked
+        # inside get_iopub_msg, wakes on a final shutdown-triggered status
+        # frame, and would otherwise call _update_entry AFTER _unregister has
+        # deleted the registry file (resurrecting a partial entry with only
+        # exec_state* fields). daemon=True means a timed-out join still lets
+        # the process exit; this is a best-effort close of the common case,
+        # not a guarantee (see _update_entry's defense-in-depth for the rest).
+        observer_thread.join(timeout=2)
         _unregister(name)
         km.shutdown_kernel(now=True)
         sys.exit(0)
@@ -723,7 +778,7 @@ def stop(kernel):
     """
     if kernel and not os.path.isfile(kernel):
         entry = _load_entry(kernel)
-        if entry and _pid_alive(entry["pid"]):
+        if entry and _pid_alive(entry.get("pid")):
             outcome = _hard_terminate(kernel, entry)
             if outcome == "failed":
                 raise click.ClickException(f"Kernel '{kernel}' could not be stopped (kernel process still alive).")
@@ -778,7 +833,7 @@ def exec_code(kernel_or_code, code, detach):
         cf = _resolve_kernel(kernel_or_code)
     elif kernel_or_code is not None:
         entry = _load_entry(kernel_or_code)
-        if entry and _pid_alive(entry["pid"]) and stdin_is_pipe:
+        if entry and _pid_alive(entry.get("pid")) and stdin_is_pipe:
             cf = _resolve_kernel(kernel_or_code)
             code = sys.stdin.read().rstrip("\n")
         else:
@@ -861,15 +916,16 @@ def ls(show_all):
         return
 
     for name, entry in sorted(entries.items()):
-        pid = entry["pid"]
+        pid = entry.get("pid")
         alive = _pid_alive(pid)
         if not alive and not show_all:
             _unregister(name)
             continue
         status = "running" if alive else "dead"
-        click.echo(f"{name}\tpid={pid}\t{status}\t{entry['connection_file']}\t{_read_exec_state(entry)}")
+        cf_display = entry.get("connection_file", "<unknown: partial registry entry>")
+        click.echo(f"{name}\tpid={pid}\t{status}\t{cf_display}\t{_read_exec_state(entry)}")
 
-    live = {n: e for n, e in entries.items() if _pid_alive(e["pid"])}
+    live = {n: e for n, e in entries.items() if _pid_alive(e.get("pid"))}
     if not live and not show_all:
         click.echo("No running kernels.", err=True)
 
