@@ -54,14 +54,17 @@ pyxec start --help        # Start command options
 pyxec exec --help         # Exec command options
 pyxec stop --help         # Stop command options
 pyxec ls --help           # List command options
+pyxec attach --help       # Attach command options
 ```
 
 | Command | Purpose |
 |---------|---------|
 | `pyxec start [-n name] [--cmd '...'] [--setup '...']` | Boot a named kernel (daemonizes automatically) |
 | `pyxec exec [name] <code>` | Execute code (auto-selects if one kernel running) |
+| `pyxec exec --detach [name] <code>` | Submit code and return immediately; output captured for later `pyxec attach` |
 | `pyxec stop [name]` | Shut down a kernel (auto-selects if one kernel running) |
-| `pyxec ls [-a]` | List registered kernels and their status |
+| `pyxec ls [-a]` | List registered kernels and their status (includes busy/idle) |
+| `pyxec attach [name] [-f/--follow]` | Show output of the most recent detached execution; `--follow` tails it live |
 
 | Option (start) | Purpose |
 |-----------------|---------|
@@ -78,7 +81,7 @@ pyxec ls --help           # List command options
 pyxec ls
 ```
 
-This shows all registered kernels with name, pid, status, and connection file. Dead kernels are auto-cleaned from the registry.
+This shows all registered kernels with name, pid, status, connection file, and current busy/idle state. Dead kernels are auto-cleaned from the registry.
 
 ### Step 2: Start a Kernel
 
@@ -323,7 +326,7 @@ Specify the kernel name: `pyxec exec myproject "code"`.
 - Keep one kernel per project. The default name (git repo name) enforces this naturally.
 - Use `--setup` for imports needed immediately at boot (e.g., Django models). All imports persist regardless of whether they come from `--setup` or a regular `exec` call.
 - **Never re-import or redefine state already in the kernel.** Each exec is a continuation, not a new script.
-- For long-running queries, the execute call blocks until completion (up to 60s timeout per message).
+- Foreground `pyxec exec` enforces a 20s total-duration budget: if execution is still running at 20s, a cooperative interrupt is sent, and if it hasn't returned to idle within a further 5s grace period, the kernel is hard-terminated (all session state lost). For work that genuinely needs longer than 20s, use `pyxec exec --detach` to submit it in the background and `pyxec attach [-f]` to read/tail its output later — detached executions run under the same budget/escalation contract, so genuinely long-running work should be chunked or structured to make periodic progress rather than relying on an unbounded single call.
 - Clean up kernels when done — they hold memory and potentially DB connections.
 - Use `pyxec ls` to audit running kernels before starting new ones.
 - For Django projects, always use `pyxec-django` instead of configuring `pyxec` manually.

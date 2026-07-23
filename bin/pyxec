@@ -101,13 +101,37 @@ def _register(name, connection_file, pid):
 def _unregister(name):
     """Remove the registry entry for `name`, holding the same per-name flock
     used by _update_entry so a concurrent read-merge-write cannot race a
-    delete (consistent locking discipline with every other mutator)."""
+    delete (consistent locking discipline with every other mutator).
+
+    Also best-effort deletes the entry's last detached-execution `.out` file,
+    so a repeated start/exec --detach/stop cycle against a reused kernel name
+    doesn't leak one output file per cycle forever — UNLESS `last_async_state
+    == "hard_terminated"`, in which case the file is left alone: that state
+    value means a caller (specifically `_exec_detached`'s on_hard_terminate
+    callback) already wrote a terminal marker into that file recording that
+    hard-termination occurred (invariant 10: caller must be able to learn
+    hard-terminate, not soft-cancel, is what happened), and the registry entry
+    itself is about to be deleted — that marker file is the only durable record
+    left. This decision is made here, from the entry's own state, rather than
+    by trusting the caller's identity/context: every _unregister call site
+    behaves correctly automatically, with no keep_output_file parameter to
+    thread through and get wrong at one of _hard_terminate's several internal
+    call sites.
+    """
     _ensure_registry()
     lock_path = REGISTRY_DIR / f"{name}.lock"
     with open(lock_path, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = REGISTRY_DIR / f"{name}.json"
         if path.exists():
+            entry = _load_entry(name) or {}
+            if entry.get("last_async_state") != "hard_terminated":
+                out_path = entry.get("last_async_output_file")
+                if out_path:
+                    try:
+                        os.unlink(out_path)
+                    except OSError:
+                        pass
             path.unlink()
     try:
         lock_path.unlink()
@@ -479,7 +503,18 @@ def _daemonize_detached(name):
             if msg:
                 sys.stderr.write(msg)
                 sys.stderr.flush()
-        sys.exit(0)
+                sys.exit(0)
+            else:
+                # Pipe closed with no ready line: the driver child died before
+                # confirming submission (e.g. wait_for_ready timeout, execute()
+                # raised). Do NOT silently report success — the caller needs to
+                # know nothing was actually submitted.
+                sys.stderr.write(
+                    f"Detach failed: driver exited before confirming submission; "
+                    f"check {name}.detach.log for details\n"
+                )
+                sys.stderr.flush()
+                sys.exit(1)
 
     os.close(read_fd)
     os.setsid()
@@ -559,9 +594,36 @@ def _exec_detached(kname, kentry, cf, code):
         old_int = signal.signal(signal.SIGINT, _caller_cancel)
         old_term = signal.signal(signal.SIGTERM, _caller_cancel)
 
+        def _on_hard_terminate():
+            # Write the terminal-state marker BEFORE calling the real
+            # _hard_terminate: _hard_terminate calls _unregister internally,
+            # more than once, before it returns control here (SIGTERM-daemon
+            # success path and the pgid-SIGKILL fallback path both unregister
+            # inline) — so this write must land first, or _unregister will
+            # already have run against a registry entry that doesn't yet say
+            # "hard_terminated", and it will delete the .out file this
+            # driver is about to write its marker into. Best-effort: if this
+            # write is itself lost to a race, the only cost is _unregister
+            # also deleting the .out file (the same behavior as before this
+            # fix), not a crash.
+            _update_entry(kname, last_async_state="hard_terminated")
+            _hard_terminate(kname, kentry)
+
         with open(out_path, "w") as out:
             outcome = _drain(client, msg_id, out=out,
-                             on_hard_terminate=lambda: _hard_terminate(kname, kentry))
+                             on_hard_terminate=_on_hard_terminate)
+            if outcome.status == "hard_terminated":
+                # The registry entry is deleted as part of hard-terminate, so
+                # this is the ONE durable place that can still record the fact
+                # that hard-termination occurred (invariant 10: caller must be
+                # able to learn hard-terminate, not soft-cancel, is what
+                # happened). Write it before the file closes.
+                out.write(
+                    "\n[pyxec] Execution did not stop within the grace period "
+                    "after soft-cancel; kernel HARD-TERMINATED. ALL SESSION "
+                    "STATE DESTROYED.\n"
+                )
+                out.flush()
         final = {"completed": "done", "interrupted": "interrupted",
                  "hard_terminated": "hard_terminated"}[outcome.status]
         if outcome.status == "completed" and outcome.had_error:
@@ -589,7 +651,7 @@ def _exec_detached(kname, kentry, cf, code):
 _TEMPLATE_PAT = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
-def _status_observer(name, cf, stop_event):
+def _status_observer(name, cf, stop_event, ready_event=None):
     client = jupyter_client.BlockingKernelClient(connection_file=cf)
     client.load_connection_file()
     client.start_channels()
@@ -597,6 +659,8 @@ def _status_observer(name, cf, stop_event):
         client.wait_for_ready(timeout=30)
         _update_entry(name, exec_state="idle", exec_state_msg_id=None,
                       exec_state_ts=time.time())
+        if ready_event is not None:
+            ready_event.set()
         while not stop_event.is_set():
             try:
                 msg = client.get_iopub_msg(timeout=1)
@@ -662,10 +726,21 @@ def _run_kernel(name, cmd, setup, foreground):
         click.echo(ready_msg.rstrip(), err=True)
 
     stop_event = threading.Event()
+    observer_ready = threading.Event()
     observer_thread = threading.Thread(
-        target=_status_observer, args=(name, cf, stop_event), daemon=True
+        target=_status_observer, args=(name, cf, stop_event, observer_ready), daemon=True
     )
     observer_thread.start()
+    # Best-effort ordering: give the observer a chance to finish its own
+    # wait_for_ready()+initial idle write before --setup code is submitted, so
+    # `pyxec ls`/status queries don't report a stale "idle" while setup is
+    # actually running. Not a hard requirement — a slow-to-start observer must
+    # not block kernel startup, so this is a bounded wait, not a barrier.
+    if not observer_ready.wait(timeout=5):
+        click.echo(
+            f"Warning: status observer for '{name}' did not confirm readiness "
+            "within 5s; busy/idle status may be briefly stale.", err=True,
+        )
 
     if setup:
         client = jupyter_client.BlockingKernelClient(connection_file=cf)
@@ -697,6 +772,11 @@ def _run_kernel(name, cmd, setup, foreground):
         # eats directly into the caller's margin to observe this daemon-path
         # shutdown before it times out and falls back to pgid SIGKILL.
         observer_thread.join(timeout=2)
+        # _unregister decides for itself, from the entry's own last_async_state,
+        # whether it's safe to also delete a leftover .out file (see
+        # _unregister's docstring) — no special-casing needed here even though
+        # this handler fires on any SIGTERM, including one sent by
+        # _hard_terminate's primary path.
         _unregister(name)
         km.shutdown_kernel(now=True)
         sys.exit(0)
