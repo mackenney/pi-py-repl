@@ -24,6 +24,7 @@ import sys
 import shlex
 import signal
 import tempfile
+import time
 from pathlib import Path
 
 import click
@@ -123,11 +124,25 @@ def _list_entries():
 
 
 def _pid_alive(pid):
+    """Return whether `pid` refers to a live, non-zombie process.
+
+    Returns False for zombie processes, not just nonexistent ones: a zombie
+    still holds a process-table entry (os.kill(pid, 0) succeeds against it)
+    but is not running, will consume no further resources, and should not be
+    treated as "alive" by any liveness/hard-terminate check.
+    """
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        state = stat.rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return False
+    except (FileNotFoundError, OSError, IndexError):
+        pass
+    return True
 
 
 def _kernel_pid_from_km(km):
@@ -151,6 +166,52 @@ def _kernel_pid_from_km(km):
         if isinstance(pid, int) and pid > 0 and pid != os.getpid() and _pid_alive(pid):
             return pid
     raise RuntimeError("Could not determine kernel subprocess pid from KernelManager")
+
+
+HARD_KILL_WAIT_S = 3
+
+
+def _hard_terminate(name, entry):
+    """Unconditionally destroy the kernel session. DESTROYS ALL SESSION STATE.
+
+    Primary: SIGTERM the daemon (entry['pid']) — its handler runs a working
+    km.shutdown_kernel(now=True) (it holds the live provisioner). Fallback:
+    SIGKILL the kernel's own process group directly, using the pid/pgid
+    persisted at start. Do NOT use KernelManager(connection_file=...) here:
+    without a provisioner its shutdown_kernel() is inert (root cause of the
+    old stop bug).
+
+    Returns a short string describing which path succeeded.
+    """
+    daemon_pid = entry.get("pid")
+    kernel_pid = entry.get("kernel_pid")
+    kernel_pgid = entry.get("kernel_pgid")
+
+    if daemon_pid and _pid_alive(daemon_pid):
+        try:
+            os.kill(daemon_pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + HARD_KILL_WAIT_S
+        while time.monotonic() < deadline:
+            if kernel_pid is None or not _pid_alive(kernel_pid):
+                _unregister(name)
+                return "daemon-shutdown"
+            time.sleep(0.1)
+
+    if kernel_pid is not None and _pid_alive(kernel_pid):
+        try:
+            if kernel_pgid and kernel_pgid != os.getpgid(0):
+                os.killpg(kernel_pgid, signal.SIGKILL)
+            else:
+                os.kill(kernel_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    _unregister(name)
+    if kernel_pid is not None and _pid_alive(kernel_pid):
+        return "failed"
+    return "killed"
 
 
 def _resolve_kernel(kernel):
@@ -416,9 +477,10 @@ def stop(kernel):
     if kernel and not os.path.isfile(kernel):
         entry = _load_entry(kernel)
         if entry and _pid_alive(entry["pid"]):
-            os.kill(entry["pid"], signal.SIGTERM)
-            _unregister(kernel)
-            click.echo(f"Kernel '{kernel}' stopped.", err=True)
+            outcome = _hard_terminate(kernel, entry)
+            if outcome == "failed":
+                raise click.ClickException(f"Kernel '{kernel}' could not be stopped (kernel process still alive).")
+            click.echo(f"Kernel '{kernel}' stopped ({outcome}).", err=True)
             return
         elif entry:
             _unregister(kernel)
@@ -426,15 +488,23 @@ def stop(kernel):
             return
 
     cf = _resolve_kernel(kernel)
-    km = jupyter_client.KernelManager(connection_file=cf)
-    km.load_connection_file()
-    km.shutdown_kernel(now=True)
 
+    matched_name, matched_entry = None, None
     for name, entry in _list_entries().items():
         if entry["connection_file"] == cf:
-            _unregister(name)
+            matched_name, matched_entry = name, entry
+            break
 
-    click.echo(f"Kernel stopped: {cf}", err=True)
+    if matched_entry is None:
+        raise click.ClickException(
+            f"Kernel at '{cf}' is not registered; it cannot be stopped by connection file alone."
+        )
+
+    outcome = _hard_terminate(matched_name, matched_entry)
+    if outcome == "failed":
+        raise click.ClickException(f"Kernel at '{cf}' could not be stopped (kernel process still alive).")
+
+    click.echo(f"Kernel stopped: {cf} ({outcome}).", err=True)
 
 
 @cli.command("exec")
