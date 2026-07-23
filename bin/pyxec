@@ -25,6 +25,7 @@ import sys
 import shlex
 import signal
 import tempfile
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -415,6 +416,32 @@ def _daemonize(name):
 _TEMPLATE_PAT = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
+def _status_observer(name, cf, stop_event):
+    client = jupyter_client.BlockingKernelClient(connection_file=cf)
+    client.load_connection_file()
+    client.start_channels()
+    try:
+        client.wait_for_ready(timeout=30)
+        _update_entry(name, exec_state="idle", exec_state_msg_id=None,
+                      exec_state_ts=time.time())
+        while not stop_event.is_set():
+            try:
+                msg = client.get_iopub_msg(timeout=1)
+            except queue.Empty:
+                continue
+            if msg["msg_type"] != "status":
+                continue
+            state = msg["content"]["execution_state"]
+            if state not in ("busy", "idle"):
+                continue  # ignore "starting"
+            _update_entry(name, exec_state=state,
+                          exec_state_msg_id=msg["parent_header"].get("msg_id"),
+                          exec_state_ts=time.time())
+    finally:
+        client.stop_channels()
+
+
+
 def _run_kernel(name, cmd, setup, foreground):
     """Core kernel lifecycle: start, register, setup, wait."""
     existing = _load_entry(name)
@@ -461,6 +488,11 @@ def _run_kernel(name, cmd, setup, foreground):
     else:
         click.echo(ready_msg.rstrip(), err=True)
 
+    stop_event = threading.Event()
+    threading.Thread(
+        target=_status_observer, args=(name, cf, stop_event), daemon=True
+    ).start()
+
     if setup:
         client = jupyter_client.BlockingKernelClient(connection_file=cf)
         client.load_connection_file()
@@ -478,13 +510,16 @@ def _run_kernel(name, cmd, setup, foreground):
             )
 
     def _shutdown(*_):
+        stop_event.set()
         _unregister(name)
         km.shutdown_kernel(now=True)
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
-    signal.pause()
+    _wait = threading.Event()
+    while True:
+        _wait.wait(60)
 
 
 @click.group()
