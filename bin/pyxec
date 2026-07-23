@@ -130,6 +130,29 @@ def _pid_alive(pid):
         return False
 
 
+def _kernel_pid_from_km(km):
+    """Resolve the kernel subprocess pid from a live, just-started KernelManager.
+
+    Probes known accessors across jupyter_client versions. Fails loudly rather
+    than persisting a wrong pid (a wrong pid would make hard-terminate kill the
+    wrong process).
+    """
+    candidates = []
+    prov = getattr(km, "provisioner", None)
+    if prov is not None:
+        candidates.append(getattr(prov, "pid", None))
+        proc = getattr(prov, "process", None)
+        if proc is not None:
+            candidates.append(getattr(proc, "pid", None))
+    kern = getattr(km, "kernel", None)
+    if kern is not None:
+        candidates.append(getattr(kern, "pid", None))
+    for pid in candidates:
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid() and _pid_alive(pid):
+            return pid
+    raise RuntimeError("Could not determine kernel subprocess pid from KernelManager")
+
+
 def _resolve_kernel(kernel):
     """Resolve a kernel argument to a connection file path.
 
@@ -277,6 +300,13 @@ def _run_kernel(name, cmd, setup, foreground):
     cf = km.connection_file
 
     _register(name, cf, os.getpid())
+
+    kernel_pid = _kernel_pid_from_km(km)
+    try:
+        kernel_pgid = os.getpgid(kernel_pid)
+    except OSError:
+        kernel_pgid = None
+    _update_entry(name, kernel_pid=kernel_pid, kernel_pgid=kernel_pgid)
 
     ready_msg = f"Kernel '{name}' started (pid {os.getpid()}): {cf}\n"
     if notify_fd is not None:
