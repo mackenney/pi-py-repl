@@ -413,6 +413,121 @@ def _daemonize(name):
     return write_fd
 
 
+def _daemonize_detached(name):
+    """Double-fork variant of `_daemonize` for a detached execution driver.
+
+    Same handshake structure (parent reads one ready line off the pipe, prints
+    it, exits). Diagnostics-only stdout/stderr redirect goes to a SEPARATE log
+    file (`{name}.detach.log`) from the one `start` uses (`{name}.log`), since
+    cell output is captured to its own per-execution `.out` file instead — this
+    log only ever holds driver-side tracebacks/warnings, not cell output.
+    Does not modify or share state with `_daemonize`.
+    """
+    read_fd, write_fd = os.pipe()
+
+    pid = os.fork()
+    if pid > 0:
+        os.close(write_fd)
+        with os.fdopen(read_fd) as r:
+            msg = r.readline()
+            if msg:
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+        sys.exit(0)
+
+    os.close(read_fd)
+    os.setsid()
+
+    if os.fork() > 0:
+        sys.exit(0)
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    os.close(devnull)
+    _ensure_registry()
+    log_fd = os.open(str(REGISTRY_DIR / f"{name}.detach.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    os.dup2(log_fd, 1)
+    os.dup2(log_fd, 2)
+    os.close(log_fd)
+
+    return write_fd
+
+
+def _exec_detached(kname, kentry, cf, code):
+    """Submit `code` via a double-forked driver that outlives this process.
+
+    Ordering is load-bearing (spec invariant 11): the driver child must fully
+    attach and settle its iopub subscription BEFORE calling client.execute(),
+    or output produced immediately after submission can be silently lost to
+    ZMQ PUB/SUB's slow-joiner gap. The parent process here never touches
+    client.execute at all — only the driver child does, after settling.
+    """
+    notify_fd = _daemonize_detached(kname)
+    if notify_fd is None:
+        return   # parent already printed the ready line and exited
+
+    # --- child: strict ordering per invariant 11 ---
+    client = jupyter_client.BlockingKernelClient(connection_file=cf)
+    client.load_connection_file()
+    client.start_channels()
+
+    old_int = old_term = None
+
+    def _caller_cancel(signum, frame):
+        try:
+            _soft_cancel(client)     # best-effort; never block exit
+        except Exception:
+            pass
+        sys.exit(0)
+
+    try:
+        client.wait_for_ready(timeout=10)        # shell round-trip (kernel_info) proves
+                                                  # the connection; combined with the
+                                                  # settle confirmation below
+        # settle confirmation: wait_for_ready already performs a kernel_info round-trip
+        # and flushes iopub until it sees the kernel status; add a short bounded settle
+        # as belt-and-suspenders for SUB propagation.
+        time.sleep(0.2)
+
+        msg_id = client.execute(code)            # ONLY after the SUB is attached+settled
+        out_path = str(REGISTRY_DIR / f"{kname}.{msg_id}.out")
+
+        prev = kentry.get("last_async_output_file")   # unlink superseded log, best-effort
+        if prev and prev != out_path:
+            try:
+                os.unlink(prev)
+            except OSError:
+                pass
+
+        _update_entry(kname, last_async_msg_id=msg_id, last_async_output_file=out_path,
+                      last_async_state="running", last_async_submitted_at=time.time())
+
+        os.write(notify_fd, f"Detached: msg_id={msg_id} output={out_path}\n".encode())
+        os.close(notify_fd)
+
+        old_int = signal.signal(signal.SIGINT, _caller_cancel)
+        old_term = signal.signal(signal.SIGTERM, _caller_cancel)
+
+        with open(out_path, "w") as out:
+            outcome = _drain(client, msg_id, out=out,
+                             on_hard_terminate=lambda: _hard_terminate(kname, kentry))
+        final = {"completed": "done", "interrupted": "interrupted",
+                 "hard_terminated": "hard_terminated"}[outcome.status]
+        if outcome.status == "completed" and outcome.had_error:
+            final = "error"
+        if outcome.status != "hard_terminated":     # registry entry is gone after hard-terminate
+            _update_entry(kname, last_async_state=final)
+    finally:
+        if old_int is not None:
+            signal.signal(signal.SIGINT, old_int)
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
+        client.stop_channels()
+    sys.exit(0)
+
+
 _TEMPLATE_PAT = re.compile(r"\{([A-Za-z0-9_]+)\}")
 
 
@@ -630,7 +745,8 @@ def stop(kernel):
 @cli.command("exec")
 @click.argument("kernel_or_code", required=False, default=None)
 @click.argument("code", required=False, default=None)
-def exec_code(kernel_or_code, code):
+@click.option("--detach", is_flag=True, help="Submit and return immediately; output goes to a log readable with 'pyxec attach'.")
+def exec_code(kernel_or_code, code, detach):
     """Execute code in a running kernel.
 
     If only one kernel is running, the kernel name can be omitted.
@@ -664,6 +780,16 @@ def exec_code(kernel_or_code, code):
 
     if not code:
         raise click.ClickException("No code provided. Pass code as an argument or pipe it via stdin.")
+
+    if detach:
+        kname, kentry = _entry_for_cf(cf)
+        if kentry is None:
+            raise click.ClickException(
+                "Detached execution requires a registered kernel (found a bare connection "
+                "file with no registry entry); reattach state has nowhere to live."
+            )
+        _exec_detached(kname, kentry, cf, code)
+        return
 
     client = jupyter_client.BlockingKernelClient(connection_file=cf)
     client.load_connection_file()
