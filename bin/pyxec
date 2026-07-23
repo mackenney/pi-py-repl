@@ -232,6 +232,16 @@ def _hard_terminate(name, entry):
     return "killed"
 
 
+def _entry_for_cf(cf):
+    """Return (name, entry) for the registry entry whose connection_file == cf,
+    or (None, None). Same match rule stop already uses."""
+    for name, entry in _list_entries().items():
+        if entry.get("connection_file") == cf:
+            return name, entry
+    return None, None
+
+
+
 def _resolve_kernel(kernel):
     """Resolve a kernel argument to a connection file path.
 
@@ -623,13 +633,48 @@ def exec_code(kernel_or_code, code):
     client = jupyter_client.BlockingKernelClient(connection_file=cf)
     client.load_connection_file()
     client.start_channels()
+
+    kname, kentry = _entry_for_cf(cf)
+    on_ht = (lambda: _hard_terminate(kname, kentry)) if kentry else None
+
+    old_int = old_term = None
+
+    def _caller_cancel(signum, frame):
+        try:
+            _soft_cancel(client)     # best-effort; never block exit
+        except Exception:
+            pass
+        raise KeyboardInterrupt
+
     try:
         client.wait_for_ready(timeout=10)
         msg_id = client.execute(code)
-        had_error = _drain(client, msg_id, on_hard_terminate=None).had_error
+        old_int = signal.signal(signal.SIGINT, _caller_cancel)
+        old_term = signal.signal(signal.SIGTERM, _caller_cancel)
+        try:
+            outcome = _drain(client, msg_id, on_hard_terminate=on_ht)
+        except KeyboardInterrupt:
+            click.echo("Cancelled; soft-cancel sent to kernel (session state preserved).", err=True)
+            sys.exit(130)
     finally:
+        if old_int is not None:
+            signal.signal(signal.SIGINT, old_int)
+        if old_term is not None:
+            signal.signal(signal.SIGTERM, old_term)
         client.stop_channels()
-    if had_error:
+
+    if outcome.status == "interrupted":
+        click.echo(
+            f"Execution exceeded {DEFAULT_TOTAL_BUDGET_S}s budget; soft-cancel sent, "
+            "kernel returned to idle. Session state preserved.", err=True)
+        sys.exit(1)
+    if outcome.status == "hard_terminated":
+        click.echo(
+            f"Execution did not stop within the {GRACE_PERIOD_S}s grace period after "
+            "soft-cancel; kernel HARD-TERMINATED. ALL SESSION STATE DESTROYED "
+            "(variables, imports, open resources). Restart with: pyxec start", err=True)
+        sys.exit(1)
+    if outcome.had_error:
         sys.exit(1)
 
 
