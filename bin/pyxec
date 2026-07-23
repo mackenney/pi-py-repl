@@ -220,6 +220,29 @@ HARD_KILL_WAIT_S = 3
 KILL_SETTLE_WAIT_S = 1
 
 
+def _mark_hard_terminated_if_detached(name, entry):
+    """Best-effort: if `entry` has an in-flight detached execution
+    (last_async_state == "running"), record that it is about to be
+    hard-terminated BEFORE the caller actually calls _hard_terminate.
+
+    _hard_terminate's own _unregister calls delete the registry entry (and,
+    per _unregister's cleanup logic, the last_async_output_file UNLESS
+    last_async_state == "hard_terminated"). Without this pre-write, any
+    hard-terminate triggered from a path OTHER than _exec_detached's own
+    escalation loop (e.g. `pyxec stop` run directly against a kernel with a
+    still-running detached execution) would delete that execution's .out
+    file and registry entry with no record that hard-termination (rather
+    than some other outcome) is what happened — an invariant-10 gap for
+    every hard-terminate trigger path except the detached driver's own.
+    Mirrors the write `_exec_detached`'s `_on_hard_terminate` closure already
+    performs for its self-triggered case; called here so `stop`'s two direct
+    _hard_terminate call sites get the same protection.
+    """
+    if entry.get("last_async_state") == "running":
+        _update_entry(name, last_async_state="hard_terminated")
+
+
+
 def _hard_terminate(name, entry):
     """Unconditionally destroy the kernel session. DESTROYS ALL SESSION STATE.
 
@@ -438,6 +461,15 @@ def _drain(client, msg_id, quiet=False, out=None,
             state = "AWAIT_GRACE"
         elif state == "AWAIT_GRACE" and now >= grace_deadline:
             if on_hard_terminate is not None:
+                # TODO: on_hard_terminate()'s return value ("failed" vs
+                # "killed"/"daemon-shutdown") is currently discarded here —
+                # this unconditionally reports "hard_terminated" to the caller
+                # even in the rare case _hard_terminate could not actually
+                # confirm the kill (returned "failed"). Lower severity (SIGKILL
+                # essentially always succeeds barring a D-state-stuck process),
+                # but callers currently get an unconditional "ALL SESSION STATE
+                # DESTROYED" message regardless of confirmation. Revisit in a
+                # future pass if this needs to be surfaced precisely.
                 on_hard_terminate()
                 return DrainOutcome("hard_terminated", had_error)
             return DrainOutcome("interrupted", had_error)   # no escalation authority
@@ -461,7 +493,18 @@ def _daemonize(name):
             if msg:
                 sys.stderr.write(msg)
                 sys.stderr.flush()
-        sys.exit(0)
+                sys.exit(0)
+            else:
+                # Pipe closed with no ready line: the daemon died before
+                # confirming startup (e.g. km.start_kernel() raised due to a
+                # bad --cmd). Do NOT silently report success — the caller
+                # needs to know the kernel never actually started.
+                sys.stderr.write(
+                    f"Start failed: daemon exited before confirming startup; "
+                    f"check {name}.log for details\n"
+                )
+                sys.stderr.flush()
+                sys.exit(1)
 
     os.close(read_fd)
     os.setsid()
@@ -863,6 +906,7 @@ def stop(kernel):
     if kernel and not os.path.isfile(kernel):
         entry = _load_entry(kernel)
         if entry and _pid_alive(entry.get("pid")):
+            _mark_hard_terminated_if_detached(kernel, entry)
             outcome = _hard_terminate(kernel, entry)
             if outcome == "failed":
                 raise click.ClickException(f"Kernel '{kernel}' could not be stopped (kernel process still alive).")
@@ -882,6 +926,7 @@ def stop(kernel):
             f"Kernel at '{cf}' is not registered; it cannot be stopped by connection file alone."
         )
 
+    _mark_hard_terminated_if_detached(matched_name, matched_entry)
     outcome = _hard_terminate(matched_name, matched_entry)
     if outcome == "failed":
         raise click.ClickException(f"Kernel at '{cf}' could not be stopped (kernel process still alive).")
