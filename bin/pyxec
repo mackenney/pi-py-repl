@@ -16,12 +16,14 @@ requires jupyter_client. They communicate over ZMQ sockets defined
 in the connection file.
 """
 
+import fcntl
 import json
 import os
 import re
 import sys
 import shlex
 import signal
+import tempfile
 from pathlib import Path
 
 import click
@@ -34,23 +36,79 @@ def _ensure_registry():
     REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _register(name, connection_file, pid):
+def _atomic_write_entry(name, entry):
     _ensure_registry()
-    entry = {"connection_file": connection_file, "pid": pid}
-    (REGISTRY_DIR / f"{name}.json").write_text(json.dumps(entry))
+    fd, tmp = tempfile.mkstemp(dir=str(REGISTRY_DIR), prefix=f".{name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(entry, f)
+        os.replace(tmp, str(REGISTRY_DIR / f"{name}.json"))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _update_entry(name, **fields):
+    """Merge fields into the registry entry for `name`, atomically.
+
+    Multiple processes write disjoint field sets to the same entry (daemon:
+    exec_state*; detached driver: last_async_*). The flock serializes the
+    read-merge-replace so concurrent writers cannot drop each other's fields.
+    Locks a sidecar .lock file, NOT the json itself (os.replace swaps inodes,
+    which would break locks held on the data file).
+    """
+    _ensure_registry()
+    lock_path = REGISTRY_DIR / f"{name}.lock"
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entry = _load_entry(name) or {}
+        entry.update(fields)
+        _atomic_write_entry(name, entry)
+
+
+def _register(name, connection_file, pid):
+    entry = {
+        "schema": 2,
+        "connection_file": connection_file,
+        "pid": pid,
+        "kernel_pid": None,
+        "kernel_pgid": None,
+        "exec_state": None,
+        "exec_state_msg_id": None,
+        "exec_state_ts": None,
+        "last_async_msg_id": None,
+        "last_async_output_file": None,
+        "last_async_state": None,
+        "last_async_submitted_at": None,
+    }
+    _atomic_write_entry(name, entry)
 
 
 def _unregister(name):
     path = REGISTRY_DIR / f"{name}.json"
     if path.exists():
         path.unlink()
+    lock_path = REGISTRY_DIR / f"{name}.lock"
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
 
 
 def _load_entry(name):
     path = REGISTRY_DIR / f"{name}.json"
     if not path.exists():
         return None
-    return json.loads(path.read_text())
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError:
+        try:
+            return json.loads(path.read_text())
+        except json.JSONDecodeError:
+            return None
 
 
 def _list_entries():
