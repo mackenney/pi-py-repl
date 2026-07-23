@@ -169,6 +169,7 @@ def _kernel_pid_from_km(km):
 
 
 HARD_KILL_WAIT_S = 3
+KILL_SETTLE_WAIT_S = 1
 
 
 def _hard_terminate(name, entry):
@@ -207,6 +208,14 @@ def _hard_terminate(name, entry):
                 os.kill(kernel_pid, signal.SIGKILL)
         except OSError:
             pass
+        # SIGKILL delivery/zombie-transition is not instantaneous: the kernel
+        # may still transiently report alive for a few milliseconds after the
+        # signal is sent. Poll briefly rather than checking once immediately,
+        # to avoid a false "failed" verdict racing the kernel's own state
+        # transition to zombie.
+        settle_deadline = time.monotonic() + KILL_SETTLE_WAIT_S
+        while time.monotonic() < settle_deadline and _pid_alive(kernel_pid):
+            time.sleep(0.05)
 
     _unregister(name)
     if kernel_pid is not None and _pid_alive(kernel_pid):
