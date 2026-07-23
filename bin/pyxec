@@ -19,18 +19,27 @@ in the connection file.
 import fcntl
 import json
 import os
+import queue
 import re
 import sys
 import shlex
 import signal
 import tempfile
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import click
 import jupyter_client
 
 REGISTRY_DIR = Path.home() / ".local" / "share" / "pyxec"
+
+DEFAULT_TOTAL_BUDGET_S = 20   # spec-resolved default total-duration budget
+GRACE_PERIOD_S = 5            # spec-resolved soft-cancel grace period
+IDLE_POLL_S = 1               # iopub poll window; NOT a cancellation trigger
+
+DrainOutcome = namedtuple("DrainOutcome", ["status", "had_error"])
+# status: "completed" | "interrupted" | "hard_terminated"
 
 
 def _ensure_registry():
@@ -266,38 +275,95 @@ def _default_name():
     return Path.cwd().name
 
 
-def _drain(client, msg_id, quiet=False):
-    """Drain iopub messages for a given execution.
+def _soft_cancel(client):
+    """Cooperative interrupt via the control channel. Works from a plain
+    session-address-only BlockingKernelClient (no KernelManager/provisioner
+    needed): ipykernel handles interrupt_request unconditionally and SIGINTs
+    its own process group from inside the kernel."""
+    client.control_channel.send(client.session.msg("interrupt_request", content={}))
 
-    Returns True if an error was encountered, False otherwise.
+
+def _drain(client, msg_id, quiet=False, out=None,
+           total_budget=DEFAULT_TOTAL_BUDGET_S, on_hard_terminate=None):
+    """Drain iopub messages for a given execution, enforcing a total-duration
+    time budget distinct from the per-poll idle window (spec invariant 1).
+
+    On budget expiry: send a soft-cancel (control-channel interrupt_request,
+    invariant 6) and wait up to GRACE_PERIOD_S for the execution to return to
+    idle (invariant 7). If it does not, call on_hard_terminate() (if provided)
+    and report "hard_terminated", else report "interrupted" (no escalation
+    authority available to this caller).
+
+    `out`, when given a file-like object, receives stream/execute_result/error
+    text instead of sys.stdout/sys.stderr (used by the detached driver to sink
+    output to a file). Defaults to current stdout/stderr behavior.
+
+    Returns a DrainOutcome(status, had_error).
     """
     had_error = False
+    deadline = None if total_budget is None else time.monotonic() + total_budget
+    grace_deadline = None
+    state = "RUNNING"
     while True:
-        msg = client.get_iopub_msg(timeout=60)
-        if msg["parent_header"].get("msg_id") != msg_id:
-            continue
-        mt = msg["msg_type"]
-        content = msg["content"]
-        if quiet:
-            if mt == "error":
+        try:
+            msg = client.get_iopub_msg(timeout=IDLE_POLL_S)
+        except queue.Empty:
+            msg = None
+        if msg is not None and msg["parent_header"].get("msg_id") == msg_id:
+            mt = msg["msg_type"]
+            content = msg["content"]
+            if quiet:
+                if mt == "error":
+                    had_error = True
+                    print("\n".join(content["traceback"]), file=sys.stderr)
+                elif mt == "status" and content["execution_state"] == "idle":
+                    return DrainOutcome("completed" if state == "RUNNING" else "interrupted", had_error)
+                continue
+            if mt == "stream":
+                if out is not None:
+                    out.write(content["text"])
+                    out.flush()
+                else:
+                    stream = sys.stdout if content["name"] == "stdout" else sys.stderr
+                    stream.write(content["text"])
+                    stream.flush()
+            elif mt == "error":
                 had_error = True
-                print("\n".join(content["traceback"]), file=sys.stderr)
+                text = "\n".join(content["traceback"])
+                if out is not None:
+                    out.write(text + "\n")
+                    out.flush()
+                else:
+                    print(text, file=sys.stderr)
+            elif mt == "execute_result":
+                text = content["data"].get("text/plain", "")
+                if text:
+                    if out is not None:
+                        out.write(text + "\n")
+                        out.flush()
+                    else:
+                        print(text)
+                        sys.stdout.flush()
             elif mt == "status" and content["execution_state"] == "idle":
-                break
+                return DrainOutcome("completed" if state == "RUNNING" else "interrupted", had_error)
             continue
-        if mt == "stream":
-            stream = sys.stdout if content["name"] == "stdout" else sys.stderr
-            stream.write(content["text"])
-        elif mt == "error":
-            had_error = True
-            print("\n".join(content["traceback"]), file=sys.stderr)
-        elif mt == "execute_result":
-            text = content["data"].get("text/plain", "")
-            if text:
-                print(text)
-        elif mt == "status" and content["execution_state"] == "idle":
-            break
-    return had_error
+        now = time.monotonic()
+        if state == "RUNNING" and deadline is not None and now >= deadline:
+            try:
+                _soft_cancel(client)
+            except Exception:
+                pass
+            grace_deadline = time.monotonic() + GRACE_PERIOD_S
+            state = "AWAIT_GRACE"
+        elif state == "AWAIT_GRACE" and now >= grace_deadline:
+            if on_hard_terminate is not None:
+                on_hard_terminate()
+                return DrainOutcome("hard_terminated", had_error)
+            return DrainOutcome("interrupted", had_error)   # no escalation authority
+            # (invariant 8: the grace check is a single monotonic comparison; a
+            # recovering kernel may still be hard-terminated. Accepted race — do
+            # not add slack or retries.)
+
 
 
 def _daemonize(name):
@@ -392,7 +458,7 @@ def _run_kernel(name, cmd, setup, foreground):
         try:
             client.wait_for_ready(timeout=30)
             msg_id = client.execute(setup)
-            had_error = _drain(client, msg_id, quiet=True)
+            had_error = _drain(client, msg_id, quiet=True, total_budget=None).had_error
         finally:
             client.stop_channels()
         if had_error:
@@ -560,7 +626,7 @@ def exec_code(kernel_or_code, code):
     try:
         client.wait_for_ready(timeout=10)
         msg_id = client.execute(code)
-        had_error = _drain(client, msg_id)
+        had_error = _drain(client, msg_id, on_hard_terminate=None).had_error
     finally:
         client.stop_channels()
     if had_error:
