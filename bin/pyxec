@@ -234,7 +234,6 @@ KILL_SETTLE_WAIT_S = 1
 # _hard_terminate is left to run to completion and its own return value
 # drives caller-visible outcome reporting.
 _HARD_TERMINATE_IN_PROGRESS = False
-KILL_SETTLE_WAIT_S = 1
 
 
 def _mark_hard_terminated_if_detached(name, entry):
