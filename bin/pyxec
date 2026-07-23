@@ -242,6 +242,18 @@ def _entry_for_cf(cf):
     return None, None
 
 
+def _read_exec_state(entry):
+    """busy/idle from daemon-maintained fields; 'unknown' when the backing
+    state is absent or untrustworthy (v1 entry, daemon dead). Spec: absent
+    capability, not a degraded guess."""
+    state = entry.get("exec_state")
+    if state not in ("busy", "idle"):
+        return "unknown"
+    if not _pid_alive(entry.get("pid", -1)):
+        return "unknown"   # observer is dead; last cached value is untrustworthy
+    return state
+
+
 
 def _resolve_kernel(kernel):
     """Resolve a kernel argument to a connection file path.
@@ -855,12 +867,57 @@ def ls(show_all):
             _unregister(name)
             continue
         status = "running" if alive else "dead"
-        click.echo(f"{name}\tpid={pid}\t{status}\t{entry['connection_file']}")
+        click.echo(f"{name}\tpid={pid}\t{status}\t{entry['connection_file']}\t{_read_exec_state(entry)}")
 
     live = {n: e for n, e in entries.items() if _pid_alive(e["pid"])}
     if not live and not show_all:
         click.echo("No running kernels.", err=True)
 
 
+@cli.command()
+@click.argument("kernel", required=False, default=None)
+@click.option("--follow", "-f", is_flag=True, help="Keep reading as output is appended (tail -f).")
+def attach(kernel, follow):
+    """Show output of the most recent detached execution.
+
+    KERNEL can be a name or connection file path. If omitted and only
+    one kernel is running, attaches to that one.
+
+    \b
+    Examples:
+        pyxec attach
+        pyxec attach myproject
+        pyxec attach myproject --follow
+    """
+    cf = _resolve_kernel(kernel)
+    kname, entry = _entry_for_cf(cf)
+    if entry is None or not entry.get("last_async_output_file"):
+        raise click.ClickException(
+            "No detached execution recorded for this kernel. "
+            "Submit one with: pyxec exec --detach ...")
+    out_path = entry["last_async_output_file"]
+    if not os.path.exists(out_path):
+        raise click.ClickException(f"Recorded output file missing: {out_path}")
+    state = entry.get("last_async_state") or "unknown"
+    click.echo(f"msg_id={entry.get('last_async_msg_id')} state={state}", err=True)
+    with open(out_path) as f:
+        content = f.read()
+        sys.stdout.write(content)
+        sys.stdout.flush()
+        if follow and state == "running":
+            while True:
+                time.sleep(0.5)
+                more = f.read()
+                if more:
+                    sys.stdout.write(more)
+                    sys.stdout.flush()
+                fresh = _load_entry(kname) or {}
+                state = fresh.get("last_async_state") or "unknown"
+                if state != "running":
+                    tail = f.read()
+                    if tail:
+                        sys.stdout.write(tail)
+                        sys.stdout.flush()
+                    break
 if __name__ == "__main__":
     cli()
