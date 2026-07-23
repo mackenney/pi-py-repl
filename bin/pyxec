@@ -292,7 +292,7 @@ def _resolve_kernel(kernel):
     (auto-selects if exactly one kernel is running).
     """
     if kernel is None:
-        entries = {n: e for n, e in _list_entries().items() if _pid_alive(e["pid"])}
+        entries = {n: e for n, e in _list_entries().items() if _pid_alive(e.get("pid", -1))}
         if len(entries) == 0:
             raise click.ClickException("No running kernels. Start one with: pyxec start")
         if len(entries) == 1:
@@ -692,6 +692,10 @@ def _run_kernel(name, cmd, setup, foreground):
         # exec_state* fields). daemon=True means a timed-out join still lets
         # the process exit; this is a best-effort close of the common case,
         # not a guarantee (see _update_entry's defense-in-depth for the rest).
+        # Keep this comfortably below HARD_KILL_WAIT_S (module-level constant,
+        # used by _hard_terminate's daemon-shutdown poll): a long join here
+        # eats directly into the caller's margin to observe this daemon-path
+        # shutdown before it times out and falls back to pgid SIGKILL.
         observer_thread.join(timeout=2)
         _unregister(name)
         km.shutdown_kernel(now=True)
@@ -791,11 +795,7 @@ def stop(kernel):
 
     cf = _resolve_kernel(kernel)
 
-    matched_name, matched_entry = None, None
-    for name, entry in _list_entries().items():
-        if entry["connection_file"] == cf:
-            matched_name, matched_entry = name, entry
-            break
+    matched_name, matched_entry = _entry_for_cf(cf)
 
     if matched_entry is None:
         raise click.ClickException(
